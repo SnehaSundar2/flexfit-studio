@@ -1,40 +1,31 @@
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
-import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
-import { bookings, classes, memberships, checkins, users } from "@/db/schema";
+import { and, asc, eq, sql } from "drizzle-orm";
+import { bookings, classes, checkins, users } from "@/db/schema";
 import { router, protectedProcedure, staffProcedure } from "../trpc";
+import { hoursUntil } from "@/lib/time";
+import {
+  checkClassIsBookable,
+  hasActiveBooking,
+  isClassFull,
+  tryClaimPersonalBookedSlot,
+} from "../services/booking-eligibility";
+import { promoteNextPersonalWaitlisted } from "../services/waitlist";
+import {
+  checkSufficientCredits,
+  reservePersonalCredit,
+  restorePersonalCredit,
+  refundPersonalCredit,
+  chargePromotedMemberCredit,
+} from "../services/personal-credit";
+
+export { UNLIMITED_CREDITS } from "../services/personal-credit";
 
 /**
  * Members may cancel free of charge up to this many hours before the class
  * starts. Cancelling later still frees the spot but forfeits the credit.
  */
 export const FREE_CANCELLATION_HOURS = 12;
-
-/** Plans with this many credits are treated as unlimited and never decrement. */
-export const UNLIMITED_CREDITS = 999;
-
-function hoursUntil(iso: string, now = new Date()): number {
-  return (new Date(iso).getTime() - now.getTime()) / 36e5;
-}
-
-async function activeMembershipFor(
-  db: typeof import("@/db").db,
-  userId: number,
-) {
-  const today = new Date().toISOString().slice(0, 10);
-  return db
-    .select()
-    .from(memberships)
-    .where(
-      and(
-        eq(memberships.userId, userId),
-        eq(memberships.status, "active"),
-        sql`${memberships.endDate} >= ${today}`,
-      ),
-    )
-    .orderBy(desc(memberships.endDate))
-    .get();
-}
 
 export const bookingsRouter = router({
   mine: protectedProcedure
@@ -67,92 +58,109 @@ export const bookingsRouter = router({
   book: protectedProcedure
     .input(z.object({ classId: z.number() }))
     .mutation(async ({ ctx, input }) => {
-      const cls = await ctx.db
-        .select()
-        .from(classes)
-        .where(eq(classes.id, input.classId))
-        .get();
-
-      if (!cls) {
-        throw new TRPCError({ code: "NOT_FOUND", message: "Class not found." });
+      const eligibility = await checkClassIsBookable(ctx.db, input.classId);
+      if (!eligibility.ok) {
+        throw new TRPCError({ code: eligibility.code, message: eligibility.reason });
       }
-      if (cls.cancelled) {
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: "This class has been cancelled.",
-        });
-      }
-      if (hoursUntil(cls.startsAt) <= 0) {
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: "This class has already started.",
-        });
-      }
+      const cls = eligibility.cls;
 
-      const existing = await ctx.db
-        .select()
-        .from(bookings)
-        .where(
-          and(
-            eq(bookings.classId, cls.id),
-            eq(bookings.userId, ctx.user.id),
-            inArray(bookings.status, ["booked", "waitlisted"]),
-          ),
-        )
-        .get();
+      const alreadyOnList = await hasActiveBooking(ctx.db, bookings, {
+        classId: cls.id,
+        userId: ctx.user.id,
+      });
 
-      if (existing) {
+      if (alreadyOnList) {
         throw new TRPCError({
           code: "CONFLICT",
           message: "You are already on the list for this class.",
         });
       }
 
-      const membership = await activeMembershipFor(ctx.db, ctx.user.id);
-      if (!membership) {
-        throw new TRPCError({
-          code: "FORBIDDEN",
-          message: "An active membership is required to book classes.",
-        });
+      const creditCheck = await checkSufficientCredits(ctx.db, {
+        userId: ctx.user.id,
+        cost: cls.creditCost,
+      });
+      if (!creditCheck.ok) {
+        throw new TRPCError({ code: creditCheck.code, message: creditCheck.reason });
       }
+      const { membership, unlimited } = creditCheck;
 
-      const unlimited = membership.creditsRemaining >= UNLIMITED_CREDITS;
-      if (!unlimited && membership.creditsRemaining < cls.creditCost) {
-        throw new TRPCError({
-          code: "FORBIDDEN",
-          message: "Not enough class credits remaining.",
-        });
-      }
+      // A non-atomic heuristic, same as before this fix: decides whether we even
+      // attempt a confirmed spot. The atomic claim below is what actually enforces
+      // capacity - this is only used to decide whether a credit reservation is
+      // worth attempting up front.
+      const isFull = await isClassFull(ctx.db, bookings, {
+        classId: cls.id,
+        capacity: cls.capacity,
+      });
 
-      const [{ count }] = await ctx.db
-        .select({ count: sql<number>`count(*)` })
-        .from(bookings)
-        .where(
-          and(eq(bookings.classId, cls.id), eq(bookings.status, "booked")),
-        );
+      // Only a confirmed ("booked") spot on a finite plan actually spends a credit -
+      // waitlisted bookings and unlimited plans never decrement, exactly as before.
+      const needsReservation = !isFull && !unlimited;
 
-      const isFull = Number(count) >= cls.capacity;
-
-      const created = await ctx.db
-        .insert(bookings)
-        .values({
-          classId: cls.id,
-          userId: ctx.user.id,
+      if (needsReservation) {
+        const reserved = await reservePersonalCredit(ctx.db, {
           membershipId: membership.id,
-          status: isFull ? "waitlisted" : "booked",
-          creditsUsed: isFull ? 0 : cls.creditCost,
-        })
-        .returning()
-        .get();
-
-      if (!isFull && !unlimited) {
-        await ctx.db
-          .update(memberships)
-          .set({ creditsRemaining: membership.creditsRemaining - cls.creditCost })
-          .where(eq(memberships.id, membership.id));
+          cost: cls.creditCost,
+        });
+        if (!reserved) {
+          // Someone else's concurrent booking reserved the last of the balance
+          // between our sufficiency check and this atomic reservation attempt.
+          throw new TRPCError({
+            code: "FORBIDDEN",
+            message: "Not enough class credits remaining.",
+          });
+        }
       }
 
-      return created;
+      let creditRestored = false;
+      const restoreReservedCreditIfNeeded = async () => {
+        if (needsReservation && !creditRestored) {
+          creditRestored = true;
+          await restorePersonalCredit(ctx.db, {
+            membershipId: membership.id,
+            amount: cls.creditCost,
+          });
+        }
+      };
+
+      try {
+        if (!isFull) {
+          // Atomically claim a confirmed spot only if capacity genuinely allows it
+          // right now - this is the actual concurrency guard, not the heuristic above.
+          const claimed = await tryClaimPersonalBookedSlot(ctx.db, {
+            classId: cls.id,
+            userId: ctx.user.id,
+            membershipId: membership.id,
+            capacity: cls.capacity,
+            creditsUsed: cls.creditCost,
+          });
+          if (claimed) {
+            return claimed;
+          }
+
+          // Capacity filled between our heuristic check and this atomic attempt - the
+          // credit reserved above (if any) no longer applies to a confirmed spot, so
+          // give it back before falling through to the waitlist, exactly like the
+          // existing "full class" path would have if the heuristic had caught it.
+          await restoreReservedCreditIfNeeded();
+        }
+
+        return await ctx.db
+          .insert(bookings)
+          .values({
+            classId: cls.id,
+            userId: ctx.user.id,
+            membershipId: membership.id,
+            status: "waitlisted",
+            creditsUsed: 0,
+          })
+          .returning()
+          .get();
+      } catch (err) {
+        await restoreReservedCreditIfNeeded();
+        throw err;
+      }
     }),
 
   cancel: protectedProcedure
@@ -195,58 +203,25 @@ export const bookingsRouter = router({
         .where(eq(bookings.id, row.booking.id));
 
       if (refundable && row.booking.membershipId) {
-        const ms = await ctx.db
-          .select()
-          .from(memberships)
-          .where(eq(memberships.id, row.booking.membershipId))
-          .get();
-
-        if (ms && ms.creditsRemaining < UNLIMITED_CREDITS) {
-          await ctx.db
-            .update(memberships)
-            .set({ creditsRemaining: ms.creditsRemaining + row.booking.creditsUsed })
-            .where(eq(memberships.id, ms.id));
-        }
+        await refundPersonalCredit(ctx.db, {
+          membershipId: row.booking.membershipId,
+          amount: row.booking.creditsUsed,
+        });
       }
 
       // Freeing a confirmed spot promotes the member who has waited longest.
       if (row.booking.status === "booked") {
-        const next = await ctx.db
-          .select()
-          .from(bookings)
-          .where(
-            and(
-              eq(bookings.classId, row.cls.id),
-              eq(bookings.status, "waitlisted"),
-            ),
-          )
-          .orderBy(asc(bookings.bookedAt))
-          .get();
+        const next = await promoteNextPersonalWaitlisted(ctx.db, {
+          classId: row.cls.id,
+          creditCost: row.cls.creditCost,
+        });
 
         if (next) {
-          await ctx.db
-            .update(bookings)
-            .set({ status: "booked", creditsUsed: row.cls.creditCost })
-            .where(eq(bookings.id, next.id));
-
           if (next.membershipId) {
-            const ms = await ctx.db
-              .select()
-              .from(memberships)
-              .where(eq(memberships.id, next.membershipId))
-              .get();
-
-            if (ms && ms.creditsRemaining < UNLIMITED_CREDITS) {
-              await ctx.db
-                .update(memberships)
-                .set({
-                  creditsRemaining: Math.max(
-                    0,
-                    ms.creditsRemaining - row.cls.creditCost,
-                  ),
-                })
-                .where(eq(memberships.id, ms.id));
-            }
+            await chargePromotedMemberCredit(ctx.db, {
+              membershipId: next.membershipId,
+              cost: row.cls.creditCost,
+            });
           }
         }
       }

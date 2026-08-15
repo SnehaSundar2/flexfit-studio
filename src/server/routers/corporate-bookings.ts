@@ -1,42 +1,35 @@
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
-import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
+import { asc, eq } from "drizzle-orm";
 import {
   corporateBookings,
   classes,
   companies,
-  companyMembers,
   checkins,
   users,
 } from "@/db/schema";
 import { router, protectedProcedure, staffProcedure } from "../trpc";
+import { hoursUntil } from "@/lib/time";
+import {
+  checkClassIsBookable,
+  hasActiveBooking,
+  isClassFull,
+  tryClaimCorporateBookedSlot,
+} from "../services/booking-eligibility";
+import { promoteNextCorporateWaitlisted } from "../services/waitlist";
+import {
+  checkSufficientCompanyCredits,
+  reserveCompanyCredit,
+  restoreCompanyCredit,
+  refundCompanyCredit,
+  chargePromotedCompanyCredit,
+} from "../services/corporate-credit";
 
 /**
  * Corporate members may cancel free of charge up to this many hours before
  * the class starts. Cancelling later still frees the spot but forfeits the credit.
  */
 export const CORPORATE_FREE_CANCELLATION_HOURS = 24;
-
-function hoursUntil(iso: string, now = new Date()): number {
-  return (new Date(iso).getTime() - now.getTime()) / 36e5;
-}
-
-async function getCompanyForMember(
-  db: typeof import("@/db").db,
-  userId: number,
-) {
-  return db
-    .select()
-    .from(companyMembers)
-    .innerJoin(companies, eq(companyMembers.companyId, companies.id))
-    .where(
-      and(
-        eq(companyMembers.userId, userId),
-        eq(companies.active, true),
-      ),
-    )
-    .get();
-}
 
 export const corporateBookingsRouter = router({
   mine: protectedProcedure
@@ -71,97 +64,109 @@ export const corporateBookingsRouter = router({
   book: protectedProcedure
     .input(z.object({ classId: z.number() }))
     .mutation(async ({ ctx, input }) => {
-      const cls = await ctx.db
-        .select()
-        .from(classes)
-        .where(eq(classes.id, input.classId))
-        .get();
-
-      if (!cls) {
-        throw new TRPCError({ code: "NOT_FOUND", message: "Class not found." });
+      const eligibility = await checkClassIsBookable(ctx.db, input.classId);
+      if (!eligibility.ok) {
+        throw new TRPCError({ code: eligibility.code, message: eligibility.reason });
       }
-      if (cls.cancelled) {
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: "This class has been cancelled.",
-        });
-      }
-      if (hoursUntil(cls.startsAt) <= 0) {
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: "This class has already started.",
-        });
-      }
+      const cls = eligibility.cls;
 
-      const existing = await ctx.db
-        .select()
-        .from(corporateBookings)
-        .where(
-          and(
-            eq(corporateBookings.classId, cls.id),
-            eq(corporateBookings.userId, ctx.user.id),
-            inArray(corporateBookings.status, ["booked", "waitlisted"]),
-          ),
-        )
-        .get();
+      const alreadyOnList = await hasActiveBooking(ctx.db, corporateBookings, {
+        classId: cls.id,
+        userId: ctx.user.id,
+      });
 
-      if (existing) {
+      if (alreadyOnList) {
         throw new TRPCError({
           code: "CONFLICT",
           message: "You are already on the list for this class.",
         });
       }
 
-      const companyRow = await getCompanyForMember(ctx.db, ctx.user.id);
-      if (!companyRow) {
-        throw new TRPCError({
-          code: "FORBIDDEN",
-          message: "You are not linked to an active company.",
-        });
+      const creditCheck = await checkSufficientCompanyCredits(ctx.db, {
+        userId: ctx.user.id,
+        cost: cls.creditCost,
+      });
+      if (!creditCheck.ok) {
+        throw new TRPCError({ code: creditCheck.code, message: creditCheck.reason });
       }
+      const { company } = creditCheck;
 
-      const company = companyRow.companies;
-      if (company.creditPoolBalance < cls.creditCost) {
-        throw new TRPCError({
-          code: "FORBIDDEN",
-          message: "Your company does not have enough credits.",
-        });
-      }
+      // A non-atomic heuristic, same as before this fix: decides whether we even
+      // attempt a confirmed spot. The atomic claim below is what actually enforces
+      // capacity - this is only used to decide whether a credit reservation is
+      // worth attempting up front.
+      const isFull = await isClassFull(ctx.db, corporateBookings, {
+        classId: cls.id,
+        capacity: cls.capacity,
+      });
 
-      const [{ count }] = await ctx.db
-        .select({ count: sql<number>`count(*)` })
-        .from(corporateBookings)
-        .where(
-          and(
-            eq(corporateBookings.classId, cls.id),
-            eq(corporateBookings.status, "booked"),
-          ),
-        );
+      // Only a confirmed ("booked") spot actually spends pooled credit - waitlisted
+      // corporate bookings never decrement, exactly as before.
+      const needsReservation = !isFull;
 
-      const isFull = Number(count) >= cls.capacity;
-
-      const created = await ctx.db
-        .insert(corporateBookings)
-        .values({
-          classId: cls.id,
-          userId: ctx.user.id,
+      if (needsReservation) {
+        const reserved = await reserveCompanyCredit(ctx.db, {
           companyId: company.id,
-          status: isFull ? "waitlisted" : "booked",
-          creditsUsed: isFull ? 0 : cls.creditCost,
-        })
-        .returning()
-        .get();
-
-      if (!isFull) {
-        await ctx.db
-          .update(companies)
-          .set({
-            creditPoolBalance: company.creditPoolBalance - cls.creditCost,
-          })
-          .where(eq(companies.id, company.id));
+          cost: cls.creditCost,
+        });
+        if (!reserved) {
+          // Another employee's concurrent booking reserved the last of the pool
+          // between our sufficiency check and this atomic reservation attempt.
+          throw new TRPCError({
+            code: "FORBIDDEN",
+            message: "Your company does not have enough credits.",
+          });
+        }
       }
 
-      return created;
+      let creditRestored = false;
+      const restoreReservedCreditIfNeeded = async () => {
+        if (needsReservation && !creditRestored) {
+          creditRestored = true;
+          await restoreCompanyCredit(ctx.db, {
+            companyId: company.id,
+            amount: cls.creditCost,
+          });
+        }
+      };
+
+      try {
+        if (!isFull) {
+          // Atomically claim a confirmed spot only if capacity genuinely allows it
+          // right now - this is the actual concurrency guard, not the heuristic above.
+          const claimed = await tryClaimCorporateBookedSlot(ctx.db, {
+            classId: cls.id,
+            userId: ctx.user.id,
+            companyId: company.id,
+            capacity: cls.capacity,
+            creditsUsed: cls.creditCost,
+          });
+          if (claimed) {
+            return claimed;
+          }
+
+          // Capacity filled between our heuristic check and this atomic attempt - the
+          // credit reserved above (if any) no longer applies to a confirmed spot, so
+          // give it back before falling through to the waitlist, exactly like the
+          // existing "full class" path would have if the heuristic had caught it.
+          await restoreReservedCreditIfNeeded();
+        }
+
+        return await ctx.db
+          .insert(corporateBookings)
+          .values({
+            classId: cls.id,
+            userId: ctx.user.id,
+            companyId: company.id,
+            status: "waitlisted",
+            creditsUsed: 0,
+          })
+          .returning()
+          .get();
+      } catch (err) {
+        await restoreReservedCreditIfNeeded();
+        throw err;
+      }
     }),
 
   cancel: protectedProcedure
@@ -204,60 +209,24 @@ export const corporateBookingsRouter = router({
         .where(eq(corporateBookings.id, row.booking.id));
 
       if (refundable) {
-        const company = await ctx.db
-          .select()
-          .from(companies)
-          .where(eq(companies.id, row.booking.companyId))
-          .get();
-
-        if (company) {
-          await ctx.db
-            .update(companies)
-            .set({
-              creditPoolBalance:
-                company.creditPoolBalance + row.booking.creditsUsed,
-            })
-            .where(eq(companies.id, company.id));
-        }
+        await refundCompanyCredit(ctx.db, {
+          companyId: row.booking.companyId,
+          amount: row.booking.creditsUsed,
+        });
       }
 
       // Freeing a confirmed spot promotes the member who has waited longest.
       if (row.booking.status === "booked") {
-        const next = await ctx.db
-          .select()
-          .from(corporateBookings)
-          .where(
-            and(
-              eq(corporateBookings.classId, row.cls.id),
-              eq(corporateBookings.status, "waitlisted"),
-            ),
-          )
-          .orderBy(asc(corporateBookings.bookedAt))
-          .get();
+        const next = await promoteNextCorporateWaitlisted(ctx.db, {
+          classId: row.cls.id,
+          creditCost: row.cls.creditCost,
+        });
 
         if (next) {
-          await ctx.db
-            .update(corporateBookings)
-            .set({ status: "booked", creditsUsed: row.cls.creditCost })
-            .where(eq(corporateBookings.id, next.id));
-
-          const company = await ctx.db
-            .select()
-            .from(companies)
-            .where(eq(companies.id, next.companyId))
-            .get();
-
-          if (company && company.creditPoolBalance >= row.cls.creditCost) {
-            await ctx.db
-              .update(companies)
-              .set({
-                creditPoolBalance: Math.max(
-                  0,
-                  company.creditPoolBalance - row.cls.creditCost,
-                ),
-              })
-              .where(eq(companies.id, company.id));
-          }
+          await chargePromotedCompanyCredit(ctx.db, {
+            companyId: next.companyId,
+            cost: row.cls.creditCost,
+          });
         }
       }
 
